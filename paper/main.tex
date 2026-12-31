@@ -1,0 +1,626 @@
+\documentclass[10pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{caption}
+\usepackage{enumitem}
+\usepackage{float}
+\usepackage[hidelinks]{hyperref}
+\hypersetup{pdftitle={Token Budgets Are Not Capacity: Measuring LLM Serving Commitments Across Context Tiers, Mixes, and Shifts},
+            pdfauthor={Karthik Jeevanige},
+            pdfkeywords={LLM inference serving, capacity, long context, head-of-line blocking, performance measurement}}
+\captionsetup{font=small,labelfont=bf}
+\setlist{nosep,leftmargin=1.4em}
+\frenchspacing
+% Replace with the public repository address before submission.
+\newcommand{\repo}{\textbf{[repository URL to be inserted before submission]}}
+
+\title{Token Budgets Are Not Capacity:\\ Measuring LLM Serving Commitments Across Context Tiers, Mixes, and Shifts}
+\author{Karthik Jeevanige\\ 1Finity, a Fujitsu company\\ Richardson, TX, USA\\ \texttt{karthik.jeevanige@fujitsu.com}}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+GPU inference capacity is often sized and rationed in token units, such as tokens per minute with a fixed weight
+for output tokens. We test how well such units predict what one GPU can serve. Using vLLM 0.35.0 on one NVIDIA
+L40S and one NVIDIA H100, with Llama-3.1-8B and Qwen2.5-7B-Instruct and synthetic fixed-length requests, we measure
+the highest request rate that meets a latency target for context sizes from 2,048 to 131,072 tokens, for mixes of
+short and long requests, and across controlled shifts in the mix. First, token-count rules calibrated on sizes up
+to 8,192 tokens over-predict capacity on every 32,768- and 65,536-token configuration we could score, by 8\% to
+466\%; at 131,072 tokens capacity is below our measurement floor. Second, mixes are not additive: measured capacity
+is 17\% to 84\% of the sum-of-loads estimate. Per-request logs show the cause: all 2,414 short requests that
+arrived during a long prompt's read-in, more than their first-token bound before its end, missed that bound. An approximation with no fitted
+constant, built from the two tiers' unloaded first-token times, the long share and the latency target, was fixed
+after an exploratory run and then tested on ten mixes covering a second model, a second GPU and prefix caching.
+Its median absolute error is 12\% and its largest 25\%, about the size of the spread between repeated measurements
+(up to 31\%). Third, when long requests enter the mix, a controller that is told of the shift and re-weights its
+commitment with a hardware model keeps 55\% to 74\% of requests within the target, against 3\% to 17\% for reactive
+feedback; neither reaches 90\%. Plans, scripts, logs and the dated prediction record are public.
+\end{abstract}
+
+\section{Introduction}
+
+A capacity commitment is a promise: this pool of GPUs will serve this much work within this latency. In practice
+the amount of work is often written in tokens. Microsoft's provisioned-throughput accounting, for example, sizes
+reserved capacity in tokens per minute and counts one output token as a model-dependent number of input tokens,
+such as 4 or 8~\cite{azureptu,azuresizing}. Rate limiters, fairness schedulers and quota proposals use similar
+weighted token counts~\cite{vtc,tokenpools}. A token unit is attractive because it is simple and because a tenant
+can meter it.
+
+The difficulty is that a token is not a fixed amount of GPU work. Reading a prompt costs compute that grows with
+its length; every generated token attends to everything before it; the key-value (KV) cache that holds a
+request's context occupies memory for the whole generation; and requests that share a GPU delay one another.
+A unit that fits short chat requests may therefore misstate capacity for a workload that sends 32,000-token
+contexts, as retrieval and agent applications do. We test this with synthetic requests; we do not evaluate those
+applications or production traffic.
+
+\paragraph{An illustrative workflow.}
+Consider a GPU cloud that serves an 8-billion-parameter model on H100 GPUs and sells a tenant a tokens-per-minute
+commitment. The operator benchmarks the tenant's chat traffic: 2,048-token requests with 256 output tokens.
+In our measurements one H100 serves 12.4 such requests per second within the latency target, which is 1.53 million
+tokens per minute. The operator books that figure per GPU. Later the tenant adds a retrieval feature, and one
+request in ten now carries a 32,768-token context. The token budget implies each GPU can still take 5.0 requests
+per second of the new mix. Summing the two single-tier loads, a more careful estimate, gives 3.9. The capacity
+we measured for that mix is 1.19 requests per second, or 0.37 million tokens per minute: 24\% of the booked
+figure. Nothing is broken; the unit did not measure capacity. The operator finds out from latency alarms.
+
+This paper measures that gap on one serving engine and explains most of it. Our contributions:
+\begin{itemize}
+\item \textbf{An out-of-tier test of token-cost rules against measured single-GPU capacity}, from 2,048 to
+131,072 tokens, with each rule calibrated on short and medium sizes and scored on long ones
+(Section~\ref{sec:units}).
+\item \textbf{Direct evidence for the mechanism behind non-additive mixes, and an unfitted approximation for mix
+capacity under a latency target}, fixed after an exploratory run and then tested on a second model, a second GPU
+and with prefix caching (Section~\ref{sec:mix}).
+\item \textbf{A controlled measurement of a commitment under a shift in the mix}, comparing reactive feedback with
+a model-based correction that is notified of the shift (Section~\ref{sec:shift}).
+\item \textbf{Predictions written down before the validation runs and scored as written}, including the ones that
+failed, with the dated record and all logs released (Section~\ref{sec:pred}).
+\end{itemize}
+
+\section{Background and related work}
+
+\paragraph{Serving one request.} A request is served in two phases. \emph{Prefill} reads the whole prompt and
+produces the first token; \emph{decode} then produces one token per step. Engines batch many requests into each
+step~\cite{vllm}. Prefill steps are long and compute-bound, decode steps are short, and a long prefill step pauses
+the requests that are already generating; Sarathi-Serve introduced chunked prefill to bound those
+pauses~\cite{sarathi}, and SLOWeave adapts the chunk size to decode deadlines~\cite{sloweave}. DistServe and
+TetriInfer place the two phases on different GPUs~\cite{distserve,tetriinfer}.
+
+\paragraph{Token-based units.} Microsoft's documentation defines provisioned capacity in tokens per minute with a
+model-specific output-to-input ratio~\cite{azureptu,azuresizing}. In research, fairness for LLM serving has been
+defined with a cost function over input and output tokens~\cite{vtc}. Justitia orders agents by KV token-time,
+$\sum_{i=1}^{d}(p+i)$ for a prompt of $p$ and an output of $d$ tokens, which that paper simplifies to
+$pd+d^2/2$~\cite{justitia}; we use the exact sum $pd+d(d+1)/2$. ``Token pools'' propose entitlements in token
+throughput, KV cache and concurrency~\cite{tokenpools}, and Cheng et al.\ reserve KV memory robustly under
+uncertain output lengths~\cite{robustkv}. These works use the units for scheduling, admission or reservation. We
+did not find prior work that scores such rules as predictors of measured single-GPU capacity on context sizes they
+were not calibrated on.
+
+\paragraph{Capacity models and measurements.} SLOs-Serve defines serving capacity as the highest load with fewer
+than 10\% latency violations and gives the latency setting we adopt~\cite{slosserve}; its prompts reach about
+2,000 tokens at the 99th percentile. Ramani and Tantawi build an approximate queueing model of mean first-token
+and inter-token latency for autoscaling, validated on an H100; the model represents a workload by its average
+request lengths~\cite{queueing}. Yang et al.\ derive M/G/1 and batch-queue delay results for variable output
+lengths~\cite{yangqueue}. M\'elange chooses GPU types by cost-aware bin packing over request size, request rate and
+latency target~\cite{melange}, and Vidur simulates serving across models, workloads and scheduling
+configurations~\cite{vidur}.
+
+\paragraph{Interference between short and long requests.} That long prompts delay short requests is known, and
+this paper does not claim to discover it. TetriInfer measures interference between requests of mixed prompt and
+output lengths~\cite{tetriinfer}. Medha attributes ``convoy effects'' to long prefills, introduces preemptive
+scheduling with adaptive chunking, and reports median and 99th-percentile latency 30 and 174 times lower than
+non-preemptive systems under a heterogeneous workload~\cite{medha}. LAPS models a mix of short and long prefills
+as an M/G/1 queue and gives the extra mean wait caused by mixing, which grows with $p(1-p)(S_\ell-S_s)^2$ for a
+share $p$ of short jobs and service times $S_\ell$ and $S_s$; it then separates long from short
+prefills~\cite{laps}.
+
+\paragraph{Shifting workloads.} Cap-and-Track, from a production fleet, tracks an admission ceiling in requests
+per second by feedback on refusals and observes that a fixed rate goes stale when request sizes change. It tested
+a per-replica token budget in replay, found no clear gain for generative traffic, and lists length-aware routing
+as untested~\cite{capandtrack}.
+
+\paragraph{What this paper adds.} We take a stock engine in its default configuration and ask what can be
+\emph{promised} from it. (i) We score token-cost rules out of tier against measured capacity up to 131,072 tokens.
+(ii) Prior work has measured interference between short and long prompts and modelled its effect on mean waiting
+time. We instead turn a latency target into a capacity estimate for a two-class mix that needs only unloaded
+first-token times, show the blocking it assumes directly in per-request logs, and test its numerical predictions
+on configurations chosen before measurement. (iii) We measure, under controlled shifts, what a notified
+model-based correction adds to reactive feedback of the Cap-and-Track kind.
+
+\section{Method}
+
+\paragraph{Setup.} All runs use vLLM 0.35.0~\cite{vllm} with its default scheduler. Every server reports chunked
+prefill enabled; the H100 server's log also states its per-step budget, 8,192 tokens. Server settings: memory
+utilisation 0.90, at most 512 concurrent sequences, maximum context 131,072 (32,768 for Qwen, its shipped
+limit). Models: Llama-3.1-8B~\cite{llama31} and Qwen2.5-7B-Instruct~\cite{qwen25}. Hardware: one NVIDIA L40S
+(48\,GB, AWS \texttt{g6e.xlarge}) and one NVIDIA H100 (80\,GB, AWS \texttt{p5.4xlarge}); every result is for a
+single GPU. The KV cache holds 188,928 tokens for Llama on the L40S, 442,368 for Qwen on the L40S and 443,392 for
+Llama on the H100. Prefix caching is off except in run C. Table~\ref{tab:runs} lists the runs; not every
+configuration was measured in every run.
+
+\begin{table}[t]
+\centering\small
+\caption{Measurement runs. ``Items'': tiers, mixes and shift experiments measured.}
+\label{tab:runs}
+\begin{tabular}{lllllr}
+\toprule
+Run & GPU & Model & Prefix caching & Role & Items \\
+\midrule
+A & L40S & Llama-3.1-8B & off & exploratory & 31 \\
+B & L40S & Qwen2.5-7B-Instruct & off & validation & 18 \\
+C & L40S & Llama-3.1-8B & on, half of each prompt shared & validation & 12 \\
+D & H100 & Llama-3.1-8B & off & validation & 33 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Tiers.} A tier is written \emph{label/output}: the label is the total number of tokens a request holds
+when it finishes, so the prompt has label minus output tokens. Labels are 2,048, 4,096 and 8,192 (calibration)
+and 32,768, 65,536 and 131,072 (test); outputs are 64, 256 and 1,024. Prompts are random token ids, so no two
+requests share text unless stated; the output length is fixed by the request.
+
+\paragraph{Latency target and capacity.} We use the loose setting of SLOs-Serve~\cite{slosserve}: a request passes
+if its first token arrives within 5 times the unloaded first-token time of its tier \emph{and} its mean time per
+output token is at most 100\,ms. Unloaded times are the median of five requests sent alone
+(Table~\ref{tab:unloaded}). \emph{Capacity} in this paper always means the highest open-loop Poisson arrival rate
+at which at least 90\% of requests pass this target, for these synthetic requests on one GPU. It is not a
+universal property of the hardware.
+
+\paragraph{Abandoned requests.} The client gives up on a request that has no first token by its bound, closes the
+connection and counts the request as failed, as a caller with a deadline would. The server then stops working on
+it: in the two shift experiments with the most abandoned requests, the server's throughput log accounts for at
+most 3\% and 8\% of the prompt tokens of abandoned requests. An abandoned request therefore frees the GPU; a
+client that kept waiting would load it more.
+
+\paragraph{Search and uncertainty.} For each tier or mix we search geometrically until a passing and a failing
+rate are within a factor of 1.08, and report the geometric mean of the two. This bracket is the resolution of the
+search, not a confidence interval. Each load level is measured for 300 to 900\,s after a warm-up and needs at
+least 40 arrivals; Appendix~\ref{app:counts} gives the bracketing rates and pass counts for every mix. We do not
+measure below 0.0578 requests per second (52 arrivals in 900\,s). A tier that fails there is reported as
+``$<$0.058'': its capacity is unknown below that floor, and errors against it are lower bounds.
+
+\paragraph{Repeats.} Each run begins with three measurements of the 2,048/256 tier and stops if they differ by more
+than 10\%; all four runs passed, with spreads of 2\% to 7\%. That rule covers only this tier. The 32,768/256 tier
+and one mix were also measured two or three times in every run. Their spreads are larger, up to 25\% and 31\%
+(Table~\ref{tab:repeats}), because the pass rate of slow configurations changes slowly with load. No measurement
+was excluded; where a configuration was measured more than once we report the geometric mean of its estimates.
+
+\paragraph{Rules compared.} Each rule assigns a cost to a request with $c$ prompt and $o$ output tokens and
+predicts capacity as a budget divided by that cost: input tokens ($c$); input plus output ($c+o$); output-weighted
+($c+4o$, $c+8o$, and $c+wo$ with $w$ fitted); KV token-time ($co + o(o+1)/2$); and input plus $k$ times KV
+token-time with $k$ fitted. The budget, and $w$ or $k$, are fitted on the calibration tiers only (least squares
+on log capacity). We also score a \emph{hardware estimate} computed from the model's dimensions and the GPU's
+specifications:
+\begin{equation}
+\text{capacity} = \Bigl(T_\text{prefill}(c) + \frac{o\,t_\text{step}(b)}{b}\Bigr)^{-1},\qquad
+b=\min\Bigl(512,\Bigl\lfloor\frac{\text{KV tokens}}{c+o}\Bigr\rfloor\Bigr),
+\end{equation}
+where $T_\text{prefill}$ is the prompt's floating-point work (weights and attention) over the GPU's peak rate, and
+$t_\text{step}$ is the larger of the compute time and the memory-bandwidth time of one decode step for $b$
+sequences. We report it with one scale factor fitted on the calibration tiers, like the other rules.
+
+\paragraph{Mixes and shifts.} Mixes combine 2,048-label requests with a share $p$ of long requests. A shift
+experiment serves a first mix for 5 minutes at the highest rate that passed for it, then switches to a second mix
+for 8 or 20 minutes, under one of two policies fixed in advance. \emph{Reactive feedback}, in the style
+of~\cite{capandtrack}: every 60\,s raise the admitted rate 3\% if at most 10\% of the requests that finished
+missed the target, otherwise cut it 15\%. It is not told about the shift. \emph{Notified, model-informed}: the
+controller is told when the mix changes and what the new mix is. At that moment it multiplies the commitment by
+the ratio of the hardware estimates for the two mixes, and afterwards scales it by a trust weight
+$w\leftarrow 0.8w+0.2\cdot[\text{at most 15\% missed}]$, starting at 1. The two policies do not have the same
+information; the comparison measures what the notification and the model add to feedback, not which control law
+is better.
+
+\paragraph{Predictions fixed in advance.} Run A was exploratory. After it, on 27 December 2026, we wrote down the
+approximation of Section~\ref{sec:mix} and seven predictions with pass and fail conditions. Runs B, C and D were
+measured after that date. The dated file and the run archives, which carry their own timestamps, are in the
+repository. This is a self-kept record, not a registration with a third party.
+
+\begin{table}[t]
+\centering\small
+\caption{Unloaded first-token time (median of five requests sent alone) and single-tier capacity for every tier
+used in a mix. With these values Eq.~\ref{eq:stall} and the additive estimate can be recomputed. Run C values are
+with a warm cache. ``--'': capacity not measured.}
+\label{tab:unloaded}
+\begin{tabular}{llrr}
+\toprule
+Run & Tier (label / output) & First token, unloaded (s) & Capacity (req/s) \\
+\midrule
+\input{tables/unloaded.tex}
+\end{tabular}
+\end{table}
+
+\section{Results}
+
+\subsection{Token rules over-predict capacity at long context}\label{sec:units}
+
+Table~\ref{tab:single} gives the measured capacities. At 256 output tokens, capacity falls by a factor of about
+41 from 2,048 to 32,768 tokens on the L40S and about 23 on the H100. The L40S does not serve 32,768/64 or any
+65,536 tier at the lowest rate we measure, and the H100 does not serve 131,072 tokens there. Capacity is not
+monotone in output length: on the H100 the 256-output tier has higher capacity than both the 64- and the
+1,024-output tiers at 32,768 and at 65,536 tokens. With 64 output tokens, one pause behind another request's
+prompt is averaged over few tokens and breaks the per-token bound.
+
+\begin{table}[t]
+\centering\small
+\caption{Measured capacity in requests per second (geometric mean of the search bracket and of repeats).
+``$<$0.058'': fails at the lowest rate measured. ``--'': not measured.}
+\label{tab:single}
+\begin{tabular}{rrrrr}
+\toprule
+Label & Output & A: L40S, Llama & B: L40S, Qwen & D: H100, Llama \\
+\midrule
+\input{tables/single.tex}
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:rules} scores the rules. Three points stand out.
+
+\emph{Token counts fit short tiers poorly and long tiers worse.} With a single budget, plain and weighted token
+counts miss the calibration tiers by 10\% to 44\% (median) and then over-predict every 32,768- and 65,536-token
+tier with a measured capacity, by 8\% to 466\%. At 131,072 tokens on the H100 they predict 0.14 to 0.28 requests
+per second where the measured capacity is below 0.058, an over-prediction of at least 147\% to 384\%.
+
+\emph{A good fit on short tiers does not carry over.} Adding a KV term fits the calibration tiers within 3\% to
+11\% but still over-predicts long tiers by up to 328\%. KV token-time alone misses in both directions.
+
+\emph{The hardware estimate is closer at long context for some configurations, and not for others.} Unscaled, it
+is optimistic everywhere: measured capacity is 0.24 to 0.93 of it. With one scale factor, on the H100 it is within
+$-4$\% to $+24$\% for the 32,768 and 65,536 tiers with 256 and 1,024 output tokens, closer than any token rule
+(Appendix~\ref{app:h100}). At 64 output tokens it over-predicts by 114\% and 197\%, and on the L40S it misses the
+32,768/256 tier by 72\% to 75\%. At 131,072 tokens it predicts 0.05 to 0.10. The large misses share a cause the
+estimate does not model: time lost waiting behind other requests' prompts, the subject of the next section.
+
+\begin{table}[t]
+\centering
+\caption{Rules fitted on labels up to 8,192 and scored on longer tiers that have a measured capacity. ``Cal.'':
+median absolute error on the calibration tiers. Other columns: range of signed error; positive means the rule
+predicts more capacity than was measured. Tiers below the measurement floor are not in this table.}
+\label{tab:rules}
+\footnotesize\setlength{\tabcolsep}{3pt}
+\begin{tabular}{l rl rl rll}
+\toprule
+ & \multicolumn{2}{c}{A: L40S, Llama} & \multicolumn{2}{c}{B: L40S, Qwen} & \multicolumn{3}{c}{D: H100, Llama} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-8}
+Rule & Cal. & 32K tiers & Cal. & 32K tiers & Cal. & 32K tiers & 64K tiers \\
+\midrule
+\input{tables/rules.tex}
+\end{tabular}
+\end{table}
+
+\subsection{Mixes are not additive}\label{sec:mix}
+
+If loads added, a mix with a share $p$ of long requests would have capacity
+$1/\bigl((1-p)/C_\text{short} + p/C_\text{long}\bigr)$. Table~\ref{tab:mixes} shows that measured capacity is 17\%
+to 84\% of that value.
+
+\paragraph{The mechanism, seen directly.} The per-request logs record when each request arrived and when its
+first token came. For every valid load level of every mix we marked each short request as \emph{inside} a
+long prompt's window if it arrived after a long request and more than five unloaded short first-token times
+before that long request's first token, as observed under load. Table~\ref{tab:mechanism} gives the result. All
+2,414 short requests that arrived inside such a window missed their first-token bound. Of the 19,148 that arrived
+outside one, 1.1\% failed. Windows account for 92\% of all short-request failures. These requests got no first
+token before their bound, which is what happens if a short request must wait for the long prompt to finish. Chunked prefill, which
+is enabled in this engine by default, bounds pauses for requests that are already generating; in these runs it
+did not let a newly arrived short request start ahead of the long prompt. The long prompt itself is barely
+slowed: its first-token time under load is 1.01 to 1.05 times its unloaded time at the median.
+
+\begin{table}[t]
+\centering\small
+\caption{Short requests in mixes, by whether they arrived inside a long prompt's window (all valid load levels of
+all mixes in a run). Last column: median first-token time of long requests under load over their unloaded time.}
+\label{tab:mechanism}
+\begin{tabular}{lrrrrr}
+\toprule
+ & \multicolumn{2}{c}{Arrived inside a window} & \multicolumn{2}{c}{Arrived outside} & Long prompt \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Run & Requests & Failed & Requests & Failed & slowdown \\
+\midrule
+\input{tables/mechanism.tex}
+\end{tabular}
+\end{table}
+
+\paragraph{An approximation for mix capacity.} This observation gives a simple estimate. Let $T_\text{long}$ and
+$T_\text{short}$ be the unloaded first-token times of the two tiers and $L$ the total arrival rate. Long prompts
+arrive at rate $pL$. Each opens a window of length $T_\text{long}-5T_\text{short}$ in which an arriving short
+request will miss its bound of $5T_\text{short}$. If windows rarely overlap, the share of all requests that fail
+this way is about $(1-p)\cdot pL\cdot(T_\text{long}-5T_\text{short})$. Setting it to the 10\% allowed gives what
+we call the \emph{stall line}:
+\begin{equation}
+L_\text{stall} \;=\; \frac{0.10}{p\,(1-p)\,\bigl(T_\text{long}-5\,T_\text{short}\bigr)},
+\qquad \text{predicted capacity}=\min\bigl(L_\text{stall},\ \text{additive estimate}\bigr).
+\label{eq:stall}
+\end{equation}
+Nothing in it is fitted to mix measurements. Its inputs are the long share $p$, two unloaded times that take
+seconds to measure, the two constants of the latency target (the 10\% allowed failures and the factor 5), and
+the single-tier capacities for the additive cap.
+
+\paragraph{Assumptions.} Eq.~\ref{eq:stall} is a first-order approximation for this setting, not a general
+queueing result. It assumes (1) two request classes with Poisson arrivals; (2) that a long prompt blocks new short
+requests for its whole read-in, which Table~\ref{tab:mechanism} supports for this engine; (3) that the read-in
+under load takes about its unloaded time, which the last column of Table~\ref{tab:mechanism} supports at the
+median (the 90th percentile is 1.4 to 1.6 times); (4) that windows do not overlap; and (5) that failures from
+other causes are few. On (4): with Poisson arrivals the exact share of time covered by windows is
+$1-e^{-pL(T_\text{long}-5T_\text{short})}$, which makes the line 6\% to 7\% higher for our mixes. We report the
+linear form because it is the one we fixed in advance; the exact form has the same median error (12\%) and a
+larger maximum (34\%). The line applies when $T_\text{long}>5T_\text{short}$. Otherwise a long prompt cannot make
+a short request late by itself, and the prediction is the additive estimate.
+
+\begin{table}[t]
+\centering\small
+\caption{Mixes of 2,048-token requests with a share of long requests. Index: measured over additive. Error: the
+smaller of stall line and additive estimate, against measured. Run A is where the relation was first seen. With
+caching, single-tier capacity at 1,024 output tokens was not measured, so that row has no additive estimate.}
+\label{tab:mixes}
+\begin{tabular}{llrrrrr}
+\toprule
+Run & Long share & Measured & Additive & Index & Stall line & Error \\
+\midrule
+\input{tables/mixes.tex}
+\end{tabular}
+\end{table}
+
+\paragraph{Test.} We saw this relation in run A, so run A is not evidence for it. Across the ten mixes of runs B,
+C and D the error ranges from $-16$\% to $+25$\%, with a median absolute error of 12\% (Figure~\ref{fig:stall},
+left). The test covers a model with less than half the KV footprint per token, a GPU about four times faster, long
+requests of 65,536 tokens, and prefix caching, where the line uses the warm first-token times.
+
+\paragraph{How strong is this evidence?} The errors are about as large as the disagreement between repeated
+measurements of the same mix, which is 1\% to 31\% (Table~\ref{tab:repeats}). The data therefore support the
+statement that the line tracks mix capacity to within the repeatability of our measurements, and that it is far
+closer than the additive estimate, which is too high by 79\% to 473\% on the nine of those mixes that have one. They do not support
+a tighter accuracy claim. We also fixed in advance a second way to score: re-estimating each capacity from all
+load levels of a configuration with a logistic fit. Scored that way the median error is 7\% and the largest 33\%.
+
+\begin{figure}[t]
+\centering
+\includegraphics[height=6.4cm]{fig/fig_stall.pdf}\hfill
+\includegraphics[height=6.4cm]{fig/fig_mixshare.pdf}
+\caption{Left: mix capacity predicted by Eq.~\ref{eq:stall} against measured, 15 mixes. Open circles are the
+exploratory run; filled markers were predicted before measurement. Right: capacity against the share of
+32,768-token requests on the L40S; bars span the highest passing and lowest failing rates.}
+\label{fig:stall}
+\end{figure}
+
+\paragraph{Prefix caching.} With half of each prompt shared and caching on, the server reported a cache hit rate
+of about 50\%. In run C the long tier's first-token time fell from 4.03\,s cold to 2.42\,s warm, and mix capacity rose by
+37\% to 66\% over run A. Single-tier capacity rose by 57\% (2,048/256) and 84\% (32,768/256). The line, given the
+warm times, is within $-14$\% to $+25$\% on the three cached mixes.
+
+\paragraph{Reading the result.} In these two-class mixes, how long the long prompt takes to read predicts the
+mixing loss better than its token count does. This is consistent with the faster GPU losing a \emph{larger}
+fraction to mixing (index 0.17 to 0.41 on the H100): its short-tier capacity grows more than its long prompts
+shrink.
+
+\subsection{A commitment under a shift in the mix}\label{sec:shift}
+
+Table~\ref{tab:shifts} and Figure~\ref{fig:shift} show what happens to a commitment when the mix changes.
+
+\emph{When long prompts enter the mix}, the starting commitment is about 16 times the capacity of the new mix
+(Table~\ref{tab:shifts}). Reactive feedback cuts 15\% per minute and needs about a quarter of an hour to come
+down; meanwhile most requests fail. Over the 20 minutes after the shift, 13\% to 17\% of requests met the target
+(3\% when the long requests are 65,536 tokens). The notified, model-informed controller drops at once to within a
+factor of about 4 of the new capacity; 69\% to 74\% of requests met the target (55\% at 65,536). The pattern is
+the same on both GPUs and both models. Two cautions apply. First, this controller knew the shift time and the new
+mix and the feedback controller did not. Second, it does not deliver a commitment in our sense: it stays below
+the 90\% bar, and its admitted rate over the last three minutes is still above the measured capacity of the new
+mix in all three cases where we have that capacity.
+
+\emph{When outputs lengthen}, the change in capacity is small and both policies keep most requests within the
+target. Here the model-informed controller over-corrects: it settles at 39\% to 59\% of the measured capacity of
+the new mix, where feedback settles at 67\% to 98\%. The hardware estimate predicts a larger loss than occurs.
+
+In these experiments the model's correction helps most when the shift is large, where its own error matters
+least, and feedback does better at the final adjustment.
+
+\begin{table}[t]
+\centering\small
+\caption{Shift experiments. ``Start'': admitted rate before the shift (req/s). ``Capacity'': measured for the new
+mix (``--'': not measured). ``Passing'': share of requests after the shift that met the target. ``Rate'': mean
+admitted rate over the last three minutes.}
+\label{tab:shifts}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llrr rr rr}
+\toprule
+ & & & & \multicolumn{2}{c}{Reactive feedback} & \multicolumn{2}{c}{Notified, model-informed} \\
+\cmidrule(lr){5-6}\cmidrule(lr){7-8}
+Run & Shift & Start & Capacity & Passing & Rate & Passing & Rate \\
+\midrule
+\input{tables/shifts.tex}
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.6\linewidth]{fig/fig_shift.pdf}
+\caption{Run D (H100): 2,048/256 traffic, then 20\% of requests switch to 32,768/256 at minute 5. Top: admitted
+rate. Bottom: share of finished requests meeting the target, per minute.}
+\label{fig:shift}
+\end{figure}
+
+\subsection{Predictions scored as written}\label{sec:pred}
+
+Table~\ref{tab:pred} lists the predictions written down before runs B, C and D and their outcomes. Two did not
+hold in full. On the second model a plain input-token budget over-predicts 32,768-token tiers by only 26\% to
+28\%, and on the H100 three token rules are within 50\% at 32,768/256; token rules still over-predict every scored
+test tier, but not always by more than half. And the hardware estimate's error does not always shrink with output
+length.
+
+\begin{table}[t]
+\centering\small
+\caption{Predictions written down on 27 December 2026, before runs B, C and D.}
+\label{tab:pred}
+\begin{tabular}{p{0.47\linewidth}p{0.45\linewidth}}
+\toprule
+Prediction & Outcome \\
+\midrule
+Stall line: median absolute error at most 30\% & Holds: 7\% (B), 14\% (C), 16\% (D) \\
+Token rules over-predict every 32,768 tier by more than 50\% & Partly: input tokens $+26$\% to $+28$\% on B; three rules within 50\% at 32,768/256 on D \\
+Mix capacity below 85\% of additive for a long share of 2\% or more & Holds: 17\% to 56\% \\
+Measured over hardware estimate rises with output length & Holds on D up to 32,768; fails at 65,536 on D and at 2,048 on B \\
+Notified model-informed controller passes more requests than feedback when long prompts arrive; admits less when outputs lengthen & Holds on B and D \\
+Capacity at 32,768/64 not above 32,768/256 & Holds on D (0.36 against 0.53) \\
+Caching raises mix capacity; stall line holds with warm times & Holds on C \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{What the measurements suggest for an operator}
+
+Return to the GPU cloud of the introduction. The points below follow from the measurements for the tested engine
+and workloads. Items 3 and 4 name actions we did not test.
+
+\begin{enumerate}
+\item \textbf{State commitments per context tier.} In the tested 256-output configurations, capacity fell by 23
+to 41 times between 2,048 and 32,768 tokens; no single token rate we tried describes both. A scaled hardware
+estimate was closer for some long tiers and far off for others, so it does not replace measurement.
+\item \textbf{Check the long share against the stall line.} For a two-class mix on this engine, two unloaded
+first-token measurements and the long share give an estimate of mix capacity. In the H100 example it gives 1.15
+requests per second for a 10\% long share against 1.19 measured. More than two classes, bursty arrivals and
+multi-GPU pools are untested.
+\item \textbf{Consider separating or reordering.} The loss comes from short requests waiting behind long prompts
+on the same GPU. Routing long requests to their own GPUs, or a scheduler that lets short requests pass long
+prompts~\cite{medha,laps}, addresses that cause. How much capacity either recovers must be measured; the gap
+between the stall line and the additive estimate is only an indication.
+\item \textbf{Use what is known about a shift.} When a controller knows that the mix has changed and how, moving
+the commitment by a model's ratio at once reduced missed targets compared with waiting for feedback, and feedback
+did better afterwards. Whether this holds when the shift must be detected from the traffic is untested.
+\end{enumerate}
+
+\section{Limitations}
+
+\emph{Scope.} One serving engine and version with its default scheduler; one device of each of two GPU types; two
+models of 7 to 8 billion parameters, each on a single GPU. A scheduler that reorders or preempts prefill would
+change the mix results. Prompts are synthetic, with fixed lengths per tier and fixed output lengths. The caching
+run shares exactly half of each prompt, a choice of ours and not taken from a trace. We did not test three or
+more tiers in one mix, bursty arrivals, or production traces.
+
+\emph{Latency target.} All capacities are for one target and one abandonment rule. The stall line's constants
+follow from that target.
+
+\emph{Measurement noise.} Slow tiers and mixes are noisy: repeated measurements differ by 8\% to 25\% for the
+32,768/256 tier and by 1\% to 31\% for the repeated mix (Table~\ref{tab:repeats}). The stall line's errors are of
+that size. The intervals in Table~\ref{tab:repeats} from the logistic fit treat requests as independent and are
+narrower than the spread between repeats, so we rely on the spread. Capacities below the floor of 0.058 requests
+per second are not measured.
+
+\emph{Stall line.} It is an approximation with the assumptions listed in Section~\ref{sec:mix}. It was first seen
+in run A and tested on ten mixes, each measured once or twice.
+
+\emph{Shift experiments.} The model-informed controller is told when the mix changes and what it changes to; the
+feedback controller is not. We did not test a feedback controller with the same notice, or a model-informed
+controller that must detect the shift.
+
+\emph{Record of predictions.} The predictions are in a dated file kept by the author, released with the run
+archives; they were not registered with a third party.
+
+\section{Conclusion}
+
+On the engine, GPUs and models tested, the token-count rules we tried did not predict single-GPU capacity at long
+context, and none of them can represent that requests of different lengths delay one another. In mixes, every
+short request that arrived during a long prompt's read-in, more than its first-token bound before the end,
+missed that bound. An unfitted
+approximation built on that observation tracked mix capacity on ten held-out mixes with a median absolute error of
+12\% and a maximum of 25\%, about the repeatability of the measurements, on a second model, a second GPU and with
+prefix caching. When the mix shifted, a correction from a hardware model applied at a known shift time reduced
+missed targets relative to reactive feedback but did not meet the 90\% bar. Whether these results extend to other
+engines, larger models, real traffic and shifts that must be detected is open.
+
+\paragraph{Data and code availability.} Measurement plans, the measurement client, server logs, per-request logs
+for every load level, the analysis scripts that produce every table and figure, and the dated prediction record
+are available at \repo.
+
+\paragraph{Acknowledgments and disclosures.} The author used an AI assistant (Claude, Anthropic) to write the
+measurement and analysis code, to run the analysis and to draft this text; the author directed the study, ran the
+experiments and is responsible for the content. The author is an inventor on a pending patent application
+concerning tier-aware capacity provisioning.
+
+\begin{thebibliography}{99}\small
+\bibitem{azureptu} Microsoft. \emph{What is provisioned throughput for Foundry Models?} Microsoft Foundry documentation.
+\url{https://learn.microsoft.com/en-us/azure/ai-services/openai/concepts/provisioned-throughput}. Accessed 31 December 2026.
+\bibitem{azuresizing} Microsoft. Provisioned throughput sizing guidance. Microsoft Foundry documentation.
+\url{https://learn.microsoft.com/azure/foundry/openai/how-to/provisioned-throughput-sizing}. Accessed 31 December 2026.
+\bibitem{vtc} Y.~Sheng, S.~Cao, D.~Li, B.~Zhu, Z.~Li, D.~Zhuo, J.~E. Gonzalez, and I.~Stoica. Fairness in serving large language models. In \emph{OSDI}, 2024. arXiv:2401.00588.
+\bibitem{tokenpools} W.~J. Cunningham. Token management in multi-tenant AI inference platforms. arXiv:2603.00356, 2026.
+\bibitem{vllm} W.~Kwon, Z.~Li, S.~Zhuang, Y.~Sheng, L.~Zheng, C.~H. Yu, J.~E. Gonzalez, H.~Zhang, and I.~Stoica. Efficient memory management for large language model serving with PagedAttention. In \emph{SOSP}, 2023. arXiv:2309.06180.
+\bibitem{sarathi} A.~Agrawal, N.~Kedia, A.~Panwar, J.~Mohan, N.~Kwatra, B.~S. Gulavani, A.~Tumanov, and R.~Ramjee. Taming throughput-latency tradeoff in LLM inference with Sarathi-Serve. In \emph{OSDI}, 2024. arXiv:2403.02310.
+\bibitem{sloweave} S.~Song, Q.~Bai, J.~Hao, K.~Li, C.~Wang, and J.~Sun. Deadline-aware adaptive prefill chunking for efficient large language model serving. arXiv:2609.07883, 2026.
+\bibitem{distserve} Y.~Zhong, S.~Liu, J.~Chen, J.~Hu, Y.~Zhu, X.~Liu, X.~Jin, and H.~Zhang. DistServe: Disaggregating prefill and decoding for goodput-optimized large language model serving. In \emph{OSDI}, 2024. arXiv:2401.09670.
+\bibitem{tetriinfer} C.~Hu, H.~Huang, L.~Xu, X.~Chen, J.~Xu, S.~Chen, H.~Feng, C.~Wang, S.~Wang, Y.~Bao, N.~Sun, and Y.~Shan. Inference without interference: Disaggregate LLM inference for mixed downstream workloads. arXiv:2401.11181, 2024.
+\bibitem{justitia} M.~Yang, G.~Wang, M.~Luo, Y.~Liu, C.~Chen, H.~Zhao, Y.~Feng, Q.~Chen, and M.~Guo. Justitia: Fair and efficient scheduling of task-parallel LLM agents with selective pampering. arXiv:2510.17015, 2025.
+\bibitem{robustkv} J.~Cheng, D.~T. Do, and D.~T. Nguyen. Robust KV cache management for LLM serving under output token length uncertainty. arXiv:2607.16892, 2026.
+\bibitem{slosserve} S.~Chen, Z.~Jia, S.~Khan, A.~Krishnamurthy, and P.~B. Gibbons. SLOs-Serve: Optimized serving of multi-SLO LLMs. arXiv:2504.08784, 2025.
+\bibitem{queueing} V.~Ramani and A.~N. Tantawi. An approximate queueing model of LLM inference serving for SLO-driven autoscaling. arXiv:2609.20957, 2026.
+\bibitem{yangqueue} Y.~Yang, Y.~Xu, and L.~Jiao. A queueing theoretic perspective on low-latency LLM inference with variable token length. arXiv:2407.05347, 2024.
+\bibitem{melange} T.~Griggs, X.~Liu, J.~Yu, D.~Kim, W.-L. Chiang, A.~Cheung, and I.~Stoica. M\'elange: Cost efficient large language model serving by exploiting GPU heterogeneity. arXiv:2404.14527, 2024.
+\bibitem{vidur} A.~Agrawal, N.~Kedia, J.~Mohan, A.~Panwar, N.~Kwatra, B.~Gulavani, R.~Ramjee, and A.~Tumanov. Vidur: A large-scale simulation framework for LLM inference. In \emph{MLSys}, 2024. arXiv:2405.05465.
+\bibitem{medha} A.~Agrawal, H.~Qiu, J.~Chen, \'I.~Goiri, C.~Zhang, R.~Shahid, R.~Ramjee, A.~Tumanov, and E.~Choukse. No request left behind: Tackling heterogeneity in long-context LLM inference with Medha. arXiv:2409.17264, 2025.
+\bibitem{laps} J.~She, Z.~Li, H.~Du, S.~Wu, W.~Zheng, E.~Xing, Z.~Liu, H.~Yao, J.~Xue, and Q.~Ho. LAPS: A length-aware-prefill LLM serving system. In \emph{MLSys}, 2026. arXiv:2601.11589.
+\bibitem{capandtrack} B.~Novotny, D.~Szeto, C.~Wang, S.~Chen, G.~Z. Yuan, B.~Kamma, M.~Ge, J.~X. Zhou, and A.~Olgiati. Cap-and-Track: Optimizing LLM inference request dispatch across shifting capacity. arXiv:2611.24891, 2026.
+\bibitem{llama31} Meta. \emph{Llama 3.1 8B model card.} \url{https://huggingface.co/meta-llama/Llama-3.1-8B}, 2024.
+\bibitem{qwen25} Qwen Team. Qwen2.5 technical report. arXiv:2412.15115, 2024.
+\end{thebibliography}
+
+\appendix
+
+\section{Bracketing rates and pass counts for every mix}\label{app:counts}
+
+Table~\ref{tab:brackets} gives, for every measurement of a mix, the highest rate that passed and the lowest that
+failed, with the number of requests that met the target out of those that arrived in the measurement window. The
+reported capacity is the geometric mean of the two rates. Counts for single tiers, and every other load level
+tried, are in the repository.
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Search brackets for mixes. ``Passed'': requests meeting the target / arrivals.}
+\label{tab:brackets}
+\begin{tabular}{llrrrrr}
+\toprule
+ & & & \multicolumn{2}{c}{Highest passing} & \multicolumn{2}{c}{Lowest failing} \\
+\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+Run & Long share & Meas. & Rate & Passed & Rate & Passed \\
+\midrule
+\input{tables/brackets.tex}
+\end{tabular}
+\end{table}
+
+\section{Repeated measurements}\label{app:repeats}
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Every configuration measured more than once. ``Spread'': largest minus smallest estimate, over their
+mean. ``Logistic fit'': capacity re-estimated from all load levels of the configuration, with an interval from
+2,000 bootstrap draws that treats requests as independent and is therefore too narrow.}
+\label{tab:repeats}
+\begin{tabular}{llrrr}
+\toprule
+Run & Tier or mix & Estimates (req/s) & Spread & Logistic fit (interval) \\
+\midrule
+\input{tables/repeats.tex}
+\end{tabular}
+\end{table}
+
+\section{H100 test tiers: two predictors against measurement}\label{app:h100}
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Run D. Capacity in requests per second, measured and as predicted by the input-plus-output token rule and
+by the scaled hardware estimate, both fitted on labels up to 8,192. For 131,072 tokens the error is a lower bound.}
+\label{tab:h100pred}
+\begin{tabular}{rrrrrrr}
+\toprule
+ & & & \multicolumn{2}{c}{Input + output tokens} & \multicolumn{2}{c}{Hardware estimate, scaled} \\
+\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+Label & Output & Measured & Predicted & Error & Predicted & Error \\
+\midrule
+\input{tables/h100pred.tex}
+\end{tabular}
+\end{table}
+
+\end{document}

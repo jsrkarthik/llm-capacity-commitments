@@ -1,0 +1,555 @@
+{
+ "comment": "Run L1 (PLAN v2, Amendment 3 approved 2026-12-25): main grid on one L40S, Llama-3.1-8B, prefix caching off. Written 2026-12-25, after the pilot and before any L1 measurement. Items are in priority order; the run skips what it cannot finish before the machine's time limit. model_rate = model version 7b at utilisation 1; start_rate and the start scales only set where a search starts (mix start scale 0.3 from the pilot's mixes).",
+ "gpu": "l40s",
+ "settings": {
+  "zero_n": 5,
+  "warm_min": 30,
+  "warm_max": 240,
+  "win_min": 300,
+  "win_max": 900,
+  "win_hard_max": 900,
+  "arrivals_target": 200,
+  "min_arrivals": 40,
+  "lag_limit": 0.1,
+  "max_runs": 10,
+  "ratio": 1.08,
+  "grow": 1.3,
+  "shrink": 0.6,
+  "start_scale": 0.5,
+  "start_scale_by_group": {
+   "single": 0.6,
+   "mix": 0.3
+  },
+  "rate_floor": 0.0578,
+  "est_runs": 5.5,
+  "interval": 60,
+  "min_finished": 10
+ },
+ "items": [
+  {
+   "type": "capacity",
+   "name": "t2048_256",
+   "mix": [
+    [
+     1.0,
+     2048,
+     256
+    ]
+   ],
+   "model_rate": 4.9381,
+   "group": "single"
+  },
+  {
+   "type": "capacity",
+   "name": "t2048_256_repeat2",
+   "mix": [
+    [
+     1.0,
+     2048,
+     256
+    ]
+   ],
+   "model_rate": 4.9381,
+   "group": "single",
+   "update_scale": false
+  },
+  {
+   "type": "capacity",
+   "name": "t2048_256_repeat3",
+   "mix": [
+    [
+     1.0,
+     2048,
+     256
+    ]
+   ],
+   "model_rate": 4.9381,
+   "group": "single",
+   "update_scale": false
+  },
+  {
+   "type": "gate",
+   "name": "repeat_check",
+   "of": [
+    "t2048_256",
+    "t2048_256_repeat2",
+    "t2048_256_repeat3"
+   ],
+   "limit": 0.1
+  },
+  {
+   "type": "capacity",
+   "name": "t8192_1024",
+   "mix": [
+    [
+     1.0,
+     8192,
+     1024
+    ]
+   ],
+   "model_rate": 0.4338,
+   "group": "single"
+  },
+  {
+   "type": "capacity",
+   "name": "t32768_256",
+   "mix": [
+    [
+     1.0,
+     32768,
+     256
+    ]
+   ],
+   "model_rate": 0.2358,
+   "group": "single"
+  },
+  {
+   "type": "capacity",
+   "name": "t2048_1024",
+   "mix": [
+    [
+     1.0,
+     2048,
+     1024
+    ]
+   ],
+   "model_rate": 2.1155,
+   "group": "single"
+  },
+  {
+   "type": "capacity",
+   "name": "t32768_1024",
+   "mix": [
+    [
+     1.0,
+     32768,
+     1024
+    ]
+   ],
+   "model_rate": 0.0971,
+   "group": "single"
+  },
+  {
+   "type": "capacity",
+   "name": "mixA",
+   "mix": [
+    [
+     0.9,
+     2048,
+     256
+    ],
+    [
+     0.1,
+     32768,
+     256
+    ]
+   ],
+   "model_rate": 1.6601,
+   "group": "mix",
+   "est_runs": 6
+  },
+  {
+   "type": "capacity",
+   "name": "mixB",
+   "mix": [
+    [
+     0.9,
+     2048,
+     1024
+    ],
+    [
+     0.1,
+     32768,
+     1024
+    ]
+   ],
+   "model_rate": 0.695,
+   "group": "mix",
+   "est_runs": 6
+  },
+  {
+   "type": "shift",
+   "name": "s1_feedback",
+   "commit_from": "mixA",
+   "policy": "feedback",
+   "t_a": 300,
+   "t_b": 480,
+   "mix_a": [
+    [
+     0.9,
+     2048,
+     256
+    ],
+    [
+     0.1,
+     32768,
+     256
+    ]
+   ],
+   "mix_b": [
+    [
+     0.9,
+     2048,
+     1024
+    ],
+    [
+     0.1,
+     32768,
+     1024
+    ]
+   ]
+  },
+  {
+   "type": "shift",
+   "name": "s1_trust",
+   "commit_from": "mixA",
+   "policy": "trust",
+   "t_a": 300,
+   "t_b": 480,
+   "mix_a": [
+    [
+     0.9,
+     2048,
+     256
+    ],
+    [
+     0.1,
+     32768,
+     256
+    ]
+   ],
+   "mix_b": [
+    [
+     0.9,
+     2048,
+     1024
+    ],
+    [
+     0.1,
+     32768,
+     1024
+    ]
+   ],
+   "model_b_over_a": 0.3841
+  },
+  {
+   "type": "capacity",
+   "name": "mix20",
+   "mix": [
+    [
+     0.8,
+     2048,
+     256
+    ],
+    [
+     0.2,
+     32768,
+     256
+    ]
+   ],
+   "model_rate": 0.9977,
+   "group": "mix",
+   "est_runs": 6
+  },
+  {
+   "type": "shift",
+   "name": "s2_feedback",
+   "commit_from": "t2048_256",
+   "policy": "feedback",
+   "t_a": 300,
+   "t_b": 1200,
+   "mix_a": [
+    [
+     1.0,
+     2048,
+     256
+    ]
+   ],
+   "mix_b": [
+    [
+     0.8,
+     2048,
+     256
+    ],
+    [
+     0.2,
+     32768,
+     256
+    ]
+   ]
+  },
+  {
+   "type": "shift",
+   "name": "s2_trust",
+   "commit_from": "t2048_256",
+   "policy": "trust",
+   "t_a": 300,
+   "t_b": 1200,
+   "mix_a": [
+    [
+     1.0,
+     2048,
+     256
+    ]
+   ],
+   "mix_b": [
+    [
+     0.8,
+     2048,
+     256
+    ],
+    [
+     0.2,
+     32768,
+     256
+    ]
+   ],
+   "model_b_over_a": 0.2358
+  },
+  {
+   "type": "capacity",
+   "name": "t8192_256",
+   "mix": [
+    [
+     1.0,
+     8192,
+     256
+    ]
+   ],
+   "model_rate": 1.1157,
+   "group": "single"
+  },
+  {
+   "type": "capacity",
+   "name": "t2048_64",
+   "mix": [
+    [
+     1.0,
+     2048,
+     64
+    ]
+   ],
+   "model_rate": 8.257,
+   "group": "single"
+  },
+  {
+   "type": "capacity",
+   "name": "t4096_256",
+   "mix": [
+    [
+     1.0,
+     4096,
+     256
+    ]
+   ],
+   "model_rate": 2.3359,
+   "group": "single"
+  },
+  {
+   "type": "capacity",
+   "name": "t4096_1024",
+   "mix": [
+    [
+     1.0,
+     4096,
+     1024
+    ]
+   ],
+   "model_rate": 0.9269,
+   "group": "single"
+  },
+  {
+   "type": "capacity",
+   "name": "t4096_64",
+   "mix": [
+    [
+     1.0,
+     4096,
+     64
+    ]
+   ],
+   "model_rate": 3.9751,
+   "group": "single"
+  },
+  {
+   "type": "capacity",
+   "name": "t8192_64",
+   "mix": [
+    [
+     1.0,
+     8192,
+     64
+    ]
+   ],
+   "model_rate": 1.8859,
+   "group": "single"
+  },
+  {
+   "type": "capacity",
+   "name": "t32768_64",
+   "mix": [
+    [
+     1.0,
+     32768,
+     64
+    ]
+   ],
+   "model_rate": 0.3684,
+   "group": "single"
+  },
+  {
+   "type": "capacity",
+   "name": "t65536_256",
+   "mix": [
+    [
+     1.0,
+     65536,
+     256
+    ]
+   ],
+   "model_rate": 0.0996,
+   "group": "single",
+   "start_rate": 0.0578,
+   "update_scale": false,
+   "est_runs": 1.5
+  },
+  {
+   "type": "capacity",
+   "name": "t65536_64",
+   "mix": [
+    [
+     1.0,
+     65536,
+     64
+    ]
+   ],
+   "model_rate": 0.1435,
+   "group": "single",
+   "start_rate": 0.0578,
+   "update_scale": false,
+   "est_runs": 1.5
+  },
+  {
+   "type": "capacity",
+   "name": "t65536_1024",
+   "mix": [
+    [
+     1.0,
+     65536,
+     1024
+    ]
+   ],
+   "model_rate": 0.0449,
+   "group": "single",
+   "start_rate": 0.0578,
+   "update_scale": false,
+   "est_runs": 1.5
+  },
+  {
+   "type": "capacity",
+   "name": "mix05",
+   "mix": [
+    [
+     0.95,
+     2048,
+     256
+    ],
+    [
+     0.05,
+     32768,
+     256
+    ]
+   ],
+   "model_rate": 2.485,
+   "group": "mix",
+   "est_runs": 6
+  },
+  {
+   "type": "capacity",
+   "name": "mix02",
+   "mix": [
+    [
+     0.98,
+     2048,
+     256
+    ],
+    [
+     0.02,
+     32768,
+     256
+    ]
+   ],
+   "model_rate": 3.5406,
+   "group": "mix",
+   "est_runs": 6
+  },
+  {
+   "type": "capacity",
+   "name": "mixA_repeat2",
+   "mix": [
+    [
+     0.9,
+     2048,
+     256
+    ],
+    [
+     0.1,
+     32768,
+     256
+    ]
+   ],
+   "model_rate": 1.6601,
+   "group": "mix",
+   "est_runs": 6,
+   "update_scale": false
+  },
+  {
+   "type": "capacity",
+   "name": "t32768_256_repeat2",
+   "mix": [
+    [
+     1.0,
+     32768,
+     256
+    ]
+   ],
+   "model_rate": 0.2358,
+   "group": "single",
+   "update_scale": false
+  },
+  {
+   "type": "capacity",
+   "name": "t8192_1024_repeat2",
+   "mix": [
+    [
+     1.0,
+     8192,
+     1024
+    ]
+   ],
+   "model_rate": 0.4338,
+   "group": "single",
+   "update_scale": false
+  },
+  {
+   "type": "capacity",
+   "name": "mixA_repeat3",
+   "mix": [
+    [
+     0.9,
+     2048,
+     256
+    ],
+    [
+     0.1,
+     32768,
+     256
+    ]
+   ],
+   "model_rate": 1.6601,
+   "group": "mix",
+   "est_runs": 6,
+   "update_scale": false
+  }
+ ]
+}
